@@ -82,6 +82,13 @@ class AttendanceController {
         return ApiResponse.error(res, 'Campo obrigatorio: attendance_date', 400);
       }
 
+      const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'America/Sao_Paulo' });
+      const date = new Date(attendance_date);
+      if (typeof attendance_date !== 'string' || Number.isNaN(date.getTime()) ||
+          date.toISOString().slice(0, 10) !== attendance_date || attendance_date > today) {
+        return ApiResponse.error(res, 'Informe uma data válida, até hoje.', 400);
+      }
+
       if (!Array.isArray(records)) {
         return ApiResponse.error(res, 'Campo records deve ser um array', 400);
       }
@@ -119,7 +126,7 @@ class AttendanceController {
         listType,
       });
 
-      const savedRecords = await Attendance.replaceRecords({
+      const savedRecords = await Attendance.saveRecords({
         sessionId: session.id,
         records,
       });

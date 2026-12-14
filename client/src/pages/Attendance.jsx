@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ClipboardList, Calendar, History, Search, RefreshCw, CheckCircle, AlertCircle, Edit3, X, Eye, ShieldAlert, ArrowRight, UserCheck, UserX } from 'lucide-react';
 import useAuth from '../hooks/useAuth';
 import studentService from '../services/studentService';
@@ -45,6 +45,10 @@ function cloneAttendanceRecords(detail) {
   }));
 }
 
+function localDate() {
+  return new Date().toLocaleDateString('sv-SE', { timeZone: 'America/Sao_Paulo' });
+}
+
 function Attendance() {
   const { selectedProgramId } = useAuth();
   const [records, setRecords] = useState([]);
@@ -70,18 +74,10 @@ function Attendance() {
   const [historyDraftRecords, setHistoryDraftRecords] = useState([]);
   const [historySaving, setHistorySaving] = useState(false);
 
-  const attendanceDate = useMemo(() => {
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }, []);
-
-  const dateLabel = useMemo(
-    () => new Date().toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' }),
-    []
-  );
+  const today = localDate();
+  const [attendanceDate, setAttendanceDate] = useState(localDate);
+  const invalidDate = !attendanceDate || attendanceDate > today;
+  const [existingList, setExistingList] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -149,12 +145,14 @@ function Attendance() {
   }, [listType, siscGroups, turmaOptions]);
 
   const markStatus = (studentId, status) => {
+    if (saving) return;
+    setSuccess('');
     setRecords((prev) =>
       prev.map((record) =>
         record.id === studentId
           ? {
                ...record,
-               status: record.status === status ? null : status,
+               status: record.status === status && !record.saved ? null : status,
             }
           : record
       )
@@ -162,12 +160,16 @@ function Attendance() {
   };
 
   useEffect(() => {
+    let cancelled = false;
     const loadStudents = async () => {
       if (activeTab !== 'marking') {
         return;
       }
-      if (!selectedProgramId) {
-        setRecords([]);
+      setRecords([]);
+      setExistingList(false);
+      if (!selectedProgramId || !classGroup || invalidDate) {
+        setLoading(false);
+        setSuccess('');
         return;
       }
 
@@ -192,13 +194,15 @@ function Attendance() {
           }),
         ]);
 
+        if (cancelled) return;
+        setExistingList(Boolean(attendanceResponse.data?.session));
         const todos = studentsResponse.data || [];
         const students =
           listType === 'sisc'
-            ? todos.filter((student) => (student.sisc_group || '') === classGroup)
+            ? todos.filter((student) => (student.sisc_group || '').trim() === classGroup)
             : todos;
         const recordsByStudent = new Map(
-          (attendanceResponse.data?.records || []).map((record) => [record.student_id, record.status])
+          (attendanceResponse.data?.records || []).map((record) => [record.student_id, record])
         );
 
         setRecords(
@@ -209,21 +213,28 @@ function Attendance() {
             .map((student) => ({
               id: student.id,
               name: student.full_name,
-              status: recordsByStudent.get(student.id) || null,
+              status: recordsByStudent.get(student.id)?.status || null,
+              note: recordsByStudent.get(student.id)?.note,
+              saved: recordsByStudent.has(student.id),
               isInactive: student.is_active === false,
             }))
         );
       } catch (err) {
-        setError(err?.response?.data?.message || 'Falha ao carregar usuarios.');
+        if (!cancelled) setError(err?.response?.data?.message || 'Falha ao carregar usuários.');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     loadStudents();
-  }, [selectedProgramId, attendanceDate, classGroup, period, activeTab, listType]);
+    return () => { cancelled = true; };
+  }, [selectedProgramId, attendanceDate, classGroup, period, activeTab, listType, invalidDate]);
+
+  const historyRequest = useRef(0);
+  const detailRequest = useRef(0);
 
   const loadHistory = async () => {
+    const request = ++historyRequest.current;
     if (!selectedProgramId) {
       setHistorySessions([]);
       return;
@@ -241,35 +252,43 @@ function Attendance() {
         params.class_group = historyClassGroup === '__none__' ? '' : historyClassGroup;
       }
       const response = await attendanceService.getSessions(params);
+      if (request !== historyRequest.current) return;
       setHistorySessions(response.data?.data || response.data || []);
     } catch (err) {
+      if (request !== historyRequest.current) return;
       setError(err?.response?.data?.message || 'Falha ao carregar histórico de listas de presença.');
       setHistorySessions([]);
     } finally {
-      setHistoryLoading(false);
+      if (request === historyRequest.current) setHistoryLoading(false);
     }
   };
 
-  const openHistoryDetail = async (session) => {
+  const openHistoryDetail = async (session, edit = false) => {
+    const request = ++detailRequest.current;
     setSelectedHistorySession(session);
     setSelectedHistoryDetail(null);
     setHistoryDraftRecords([]);
-    setHistoryEditMode(false);
+    setHistoryEditMode(edit);
+    setSuccess('');
     setHistoryDetailLoading(true);
     setError('');
     try {
       const response = await attendanceService.getSessionDetail(session.id);
+      if (request !== detailRequest.current) return;
       const detail = response.data?.data || response.data || response;
       setSelectedHistoryDetail(detail);
       setHistoryDraftRecords(cloneAttendanceRecords(detail));
     } catch (err) {
+      if (request !== detailRequest.current) return;
       setError(err?.response?.data?.message || 'Falha ao carregar detalhes da lista de presença.');
     } finally {
-      setHistoryDetailLoading(false);
+      if (request === detailRequest.current) setHistoryDetailLoading(false);
     }
   };
 
   const closeHistoryDetail = () => {
+    if (historySaving) return;
+    detailRequest.current++;
     setSelectedHistorySession(null);
     setSelectedHistoryDetail(null);
     setHistoryDraftRecords([]);
@@ -326,8 +345,8 @@ function Attendance() {
       setSelectedHistoryDetail(detail);
       setHistoryDraftRecords(cloneAttendanceRecords(detail));
       setHistoryEditMode(false);
-      setSuccess('Histórico atualizado com sucesso.');
       await loadHistory();
+      setSuccess('Histórico atualizado com sucesso.');
     } catch (err) {
       setError(err?.response?.data?.message || 'Falha ao atualizar o histórico.');
     } finally {
@@ -347,6 +366,7 @@ function Attendance() {
       return;
     }
 
+    if (invalidDate || !classGroup || loading || saving) return;
     const filledRecords = records.filter((record) => record.status === 'present' || record.status === 'absent');
     if (filledRecords.length === 0) {
       setError('Marque pelo menos um usuario como presente ou ausente.');
@@ -366,14 +386,15 @@ function Attendance() {
         records: filledRecords.map((record) => ({
           student_id: record.id,
           status: record.status,
+          note: record.status === 'absent' ? record.note || null : null,
         })),
       });
 
-      setSuccess(
-        listType === 'sisc'
-          ? 'Lista de presença do SISC salva com sucesso.'
-          : 'Frequência salva com sucesso.'
-      );
+      setExistingList(true);
+      setRecords((prev) => prev.map((row) => ({
+        ...row, saved: Boolean(row.status), note: row.status === 'absent' ? row.note : null,
+      })));
+      setSuccess('Lista do ' + listType.toUpperCase() + ' de ' + formatDateBR(attendanceDate) + ' salva com sucesso.');
     } catch (err) {
       setError(err?.response?.data?.message || 'Falha ao salvar frequencia.');
     } finally {
@@ -398,7 +419,7 @@ function Attendance() {
           </div>
           <div className="flex items-center gap-2 bg-indigo-50 text-indigo-700 px-3.5 py-1.5 rounded-full border border-indigo-100 text-xs font-bold w-fit self-start sm:self-auto shrink-0">
             <Calendar className="h-4 w-4" />
-            <span>Data de Hoje: {dateLabel}</span>
+            <span>Data de Hoje: {formatDateBR(today)}</span>
           </div>
         </div>
       </div>
@@ -413,7 +434,7 @@ function Attendance() {
               : "text-slate-600 hover:text-slate-950 hover:bg-slate-50/50"
           )}
           type="button"
-          onClick={() => setActiveTab('marking')}
+          onClick={() => { if (activeTab === 'history') setAttendanceDate(today); setActiveTab('marking'); }}
         >
           Lançar Lista de Presença
         </button>
@@ -425,7 +446,7 @@ function Attendance() {
               : "text-slate-600 hover:text-slate-950 hover:bg-slate-50/50"
           )}
           type="button"
-          onClick={() => setActiveTab('history')}
+          disabled={saving} onClick={() => setActiveTab('history')}
         >
           Histórico de Listas de Presença
         </button>
@@ -469,7 +490,10 @@ function Attendance() {
                 <select
                   className="h-10 px-3 w-40 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 bg-white focus:border-indigo-500 focus:ring-indigo-500/20 focus:outline-none transition-all cursor-pointer"
                   value={listType}
-                  onChange={(event) => setListType(event.target.value)}
+                  onChange={(event) => {
+                    setHistoryClassGroup('');
+                    setListType(event.target.value);
+                  }}
                 >
                   <option value="sos">Grupos do SOS</option>
                   <option value="sisc">Grupos do SISC</option>
@@ -485,7 +509,9 @@ function Attendance() {
                 >
                   <option value="">Todos os grupos</option>
                   <option value="__none__">Sem grupo</option>
-                  {turmaOptions.map((t) => (
+                  {listType === 'sisc' ? siscGroups.map((group) => (
+                    <option key={group} value={group}>{group}</option>
+                  )) : turmaOptions.map((t) => (
                     <option key={t.id} value={t.slug}>
                       {turmaLabels.get(t.slug) || t.name}
                     </option>
@@ -571,6 +597,10 @@ function Attendance() {
                                 >
                                   <Eye className="h-3 w-3 mr-1" />
                                   Visualizar
+                                </Button>
+                                <Button type="button" size="sm" className="ml-2 h-8 text-xs bg-indigo-600 hover:bg-indigo-700"
+                                  onClick={() => openHistoryDetail(session, true)}>
+                                  <Edit3 className="h-3 w-3 mr-1" /> Editar
                                 </Button>
                               </div>
                             </td>
@@ -722,14 +752,19 @@ function Attendance() {
                     )}
                   </div>
 
+                  {error && <p role="alert" className="px-6 py-2 text-sm text-red-700">{error}</p>}
+                  {success && <p role="status" className="px-6 py-2 text-sm text-emerald-700">{success}</p>}
                   {/* Modal Footer */}
                   <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex justify-end gap-2.5">
                     {historyEditMode ? (
                       <>
-                        <Button type="button" variant="outline" className="h-9 text-xs font-bold cursor-pointer" onClick={() => setHistoryEditMode(false)}>
+                        <Button type="button" variant="outline" className="h-9 text-xs font-bold cursor-pointer" disabled={historySaving} onClick={() => {
+                          setHistoryDraftRecords(cloneAttendanceRecords(selectedHistoryDetail));
+                          setHistoryEditMode(false);
+                        }}>
                           Cancelar
                         </Button>
-                        <Button type="button" className="h-9 text-xs font-bold cursor-pointer bg-indigo-600 hover:bg-indigo-700" onClick={saveHistoryDetail} disabled={historySaving}>
+                        <Button type="button" className="h-9 text-xs font-bold cursor-pointer bg-indigo-600 hover:bg-indigo-700" onClick={saveHistoryDetail} disabled={historySaving || historyDetailLoading || !selectedHistoryDetail}>
                           {historySaving ? 'Salvando...' : 'Salvar Alterações'}
                         </Button>
                       </>
@@ -751,14 +786,24 @@ function Attendance() {
           </div>
         ) : (
           <div className="space-y-6">
+            <fieldset disabled={saving} className="min-w-0 space-y-4">
             {/* Lançar Lista de Presença - filtros */}
             <div className="flex flex-wrap items-end gap-4 p-5 rounded-2xl bg-slate-50 border border-slate-200/60 shadow-sm">
+              <label className="flex flex-col gap-1.5 text-xs font-bold text-slate-600">
+                Data da presença
+                <input type="date" required max={today} value={attendanceDate}
+                  onChange={(event) => setAttendanceDate(event.target.value)}
+                  className="h-10 px-3 rounded-lg border border-slate-200 bg-white text-slate-800" />
+              </label>
               <div className="flex flex-col gap-1.5">
                 <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider ml-0.5">Lista</label>
                 <select
                   className="h-10 px-3 w-44 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 bg-white focus:border-indigo-500 focus:ring-indigo-500/20 focus:outline-none transition-all cursor-pointer"
                   value={listType}
-                  onChange={(event) => setListType(event.target.value)}
+                  onChange={(event) => {
+                    setHistoryClassGroup('');
+                    setListType(event.target.value);
+                  }}
                 >
                   <option value="sos">Grupos do SOS</option>
                   <option value="sisc">Grupos do SISC</option>
@@ -807,13 +852,24 @@ function Attendance() {
               <Button 
                 type="button" 
                 onClick={saveAttendance} 
-                disabled={saving || loading} 
+                disabled={saving || loading || invalidDate || !records.length}
                 className="h-10 text-xs font-bold cursor-pointer bg-indigo-600 hover:bg-indigo-700"
               >
-                {saving ? 'Gravando...' : 'Salvar Lista de Presença'}
+                {saving ? 'Gravando...' : existingList ? 'Salvar alterações' : 'Salvar Lista de Presença'}
               </Button>
             </div>
 
+            {invalidDate ? (
+              <p role="alert" className="text-sm text-red-700">Escolha hoje ou uma data anterior.</p>
+            ) : attendanceDate < today && (
+              <div className="rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
+                <strong>Presença de {formatDateBR(attendanceDate)}. </strong>
+                A lista usa a composição atual do grupo. Confira quem participava nessa data.
+                {existingList && ' Já há registros. Para corrigir quem mudou de grupo, use o histórico.'}
+                <button type="button" className="ml-2 font-bold underline" onClick={() => setAttendanceDate(today)}>Voltar para hoje</button>
+              </div>
+            )}
+            </fieldset>
             {/* Attendance Marking Table */}
             <Card className="border-slate-100 shadow-xl shadow-slate-100/40 bg-white rounded-2xl overflow-hidden">
               <CardHeader className="pb-3 border-b border-slate-100/50">

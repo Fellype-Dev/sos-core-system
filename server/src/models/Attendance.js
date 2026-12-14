@@ -63,16 +63,8 @@ class Attendance {
     return this.createSession({ programId, attendanceDate, classGroup, period, createdBy, listType });
   }
 
-  static async replaceRecords({ sessionId, records }) {
-    const { error: deleteError } = await supabase
-      .from('attendance_records')
-      .delete()
-      .eq('session_id', sessionId);
-
-    if (deleteError) {
-      throw deleteError;
-    }
-
+  // Atualiza apenas as pessoas enviadas, preservando quem já mudou de grupo.
+  static async saveRecords({ sessionId, records }) {
     if (!records.length) {
       return [];
     }
@@ -86,7 +78,7 @@ class Attendance {
 
     const { data, error } = await supabase
       .from('attendance_records')
-      .insert(payload)
+      .upsert(payload, { onConflict: 'session_id,student_id' })
       .select('session_id, student_id, status, note, created_at');
 
     if (error) {
@@ -141,11 +133,19 @@ class Attendance {
   }
 
   static async listSessions({ programId, attendanceDate, classGroup, period, listType } = {}) {
+    // Contar no banco evita enviar todos os IDs na URL e truncar registros de presença.
     let query = supabase
       .from('attendance_sessions')
-      .select('id, program_id, attendance_date, class_group, period, list_type, created_by, created_at, creator:users!created_by(full_name)')
+      .select(`
+        id, program_id, attendance_date, class_group, period, list_type, created_by, created_at,
+        creator:users!created_by(full_name),
+        presentes:attendance_records(count), ausentes:attendance_records(count)
+      `)
+      .eq('presentes.status', 'present')
+      .eq('ausentes.status', 'absent')
       .order('attendance_date', { ascending: false })
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .order('id');
 
     if (programId) {
       query = query.eq('program_id', programId);
@@ -165,55 +165,24 @@ class Attendance {
       query = query.eq('period', period || '');
     }
 
-    // Sem o tipo informado, o histórico traz as duas listas.
     if (listType) {
       query = query.eq('list_type', listType);
     }
 
-    const { data, error } = await query;
-
-    if (error) {
-      throw error;
-    }
-
-    const sessions = data || [];
-    if (sessions.length === 0) {
-      return sessions;
-    }
-
-    const sessionIds = sessions.map((session) => session.id).filter(Boolean);
-    if (sessionIds.length === 0) {
-      return sessions;
-    }
-
-    const { data: records, error: recordsError } = await supabase
-      .from('attendance_records')
-      .select('session_id, status')
-      .in('session_id', sessionIds);
-
-    if (recordsError) {
-      throw recordsError;
-    }
-
-    const countsBySession = new Map();
-    (records || []).forEach((record) => {
-      const current = countsBySession.get(record.session_id) || { present: 0, absent: 0 };
-      if (record.status === 'present') {
-        current.present += 1;
-      } else if (record.status === 'absent') {
-        current.absent += 1;
+    const sessions = [];
+    const pageSize = 500;
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await query.range(offset, offset + pageSize - 1);
+      if (error) throw error;
+      for (const { presentes, ausentes, ...session } of data) {
+        sessions.push({
+          ...session,
+          present_count: presentes[0].count,
+          absent_count: ausentes[0].count,
+        });
       }
-      countsBySession.set(record.session_id, current);
-    });
-
-    return sessions.map((session) => {
-      const counts = countsBySession.get(session.id) || { present: 0, absent: 0 };
-      return {
-        ...session,
-        present_count: counts.present,
-        absent_count: counts.absent,
-      };
-    });
+      if (data.length < pageSize) return sessions;
+    }
   }
 
   static async getBulkSessionDetails({ programId, attendanceDate, startDate, endDate, classGroup, period, listType }) {
