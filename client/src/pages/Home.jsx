@@ -1,3 +1,4 @@
+import WhatsNew from '../components/WhatsNew';
 import { useState, useEffect, useMemo } from 'react';
 import {
   PieChart, Pie, BarChart, Bar, ComposedChart, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Cell, LabelList
@@ -36,6 +37,9 @@ function Home() {
   const [programData, setProgramData] = useState([]);
   const [loading, setLoading] = useState(true);
 
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+
   // Filtros do painel
   const [periodPreset, setPeriodPreset] = useState('year');
   const [customStart, setCustomStart] = useState('');
@@ -43,11 +47,13 @@ function Home() {
   const [unitFilter, setUnitFilter] = useState('all');
 
   useEffect(() => {
+    let cancelled = false;
     const extractData = (response) => response?.data?.data || response?.data || response || [];
 
     const fetchData = async () => {
       try {
         setLoading(true);
+        setLoadFailed(false);
 
         const programsToFetch = Array.isArray(availablePrograms) && availablePrograms.length > 0
           ? availablePrograms
@@ -81,17 +87,20 @@ function Home() {
           })
         );
 
-        setProgramData(results);
+        if (!cancelled) setProgramData(results);
       } catch (error) {
-        console.error('Erro ao buscar dados:', error);
+        if (cancelled) return;
+        setLoadFailed(true);
+        console.error('Falha no painel', error.response?.status || error.code);
         setProgramData([]);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     fetchData();
-  }, [availablePrograms, selectedProgramId]);
+    return () => { cancelled = true; };
+  }, [availablePrograms, selectedProgramId, retry]);
 
   // Intervalo de datas ativo derivado dos filtros
   const range = useMemo(
@@ -203,6 +212,17 @@ function Home() {
     );
   }
 
+  if (loadFailed) {
+    return (
+      <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-amber-900">
+        <p>Não foi possível carregar os dados do painel. Confira sua conexão e tente novamente.</p>
+        <button className="mt-3 font-bold underline" onClick={() => setRetry(value => value + 1)}>
+          Tentar novamente
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 font-sans pb-12">
       {/* Welcome banner */}
@@ -224,6 +244,8 @@ function Home() {
           </div>
         </div>
       </div>
+
+      <WhatsNew />
 
       {/* Filtros */}
       <DashboardFilters
